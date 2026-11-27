@@ -19,7 +19,7 @@ func main() {
 	coin := "BTC"
 
 	client := coinboss.NewClient(coinboss.WithTimeout(15 * time.Second))
-	defer client.Close()
+	defer func() { _ = client.Close() }()
 
 	ctx := context.Background()
 
@@ -60,7 +60,7 @@ func main() {
 
 // spark renders hourly total_usd values as a unicode sparkline.
 func spark(h *coinboss.OpenInterestHistoryResponse) string {
-	const bars = "▁▂▃▄▅▆▇█"
+	bars := []rune("▁▂▃▄▅▆▇█")
 	lo, hi := math.Inf(1), math.Inf(-1)
 	for _, d := range h.Data {
 		lo = math.Min(lo, d.TotalUSD)
@@ -76,9 +76,9 @@ func spark(h *coinboss.OpenInterestHistoryResponse) string {
 	for i := 0; i < len(h.Data); i += step {
 		lvl := 0
 		if span > 0 {
-			lvl = int((h.Data[i].TotalUSD - lo) / span * 7)
+			lvl = int((h.Data[i].TotalUSD - lo) / span * float64(len(bars)-1))
 		}
-		b.WriteByte(bars[lvl])
+		b.WriteRune(bars[lvl])
 	}
 	return b.String()
 }

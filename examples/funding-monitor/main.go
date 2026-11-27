@@ -20,7 +20,7 @@ func main() {
 		coinboss.WithTimeout(15*time.Second),
 		coinboss.WithCache(10*time.Second), // server TTL on this endpoint is 30s
 	)
-	defer client.Close()
+	defer func() { _ = client.Close() }()
 
 	ctx := context.Background()
 

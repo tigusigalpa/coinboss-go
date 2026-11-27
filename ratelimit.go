@@ -46,6 +46,9 @@ func newRateLimiter(n int, interval time.Duration) *rateLimiter {
 // wait blocks until a token is available or ctx is done.
 func (l *rateLimiter) wait(ctx context.Context) error {
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		l.mu.Lock()
 		now := time.Now()
 		if now.Before(l.blockUntil) {
@@ -93,7 +96,7 @@ func (l *rateLimiter) update(hdr http.Header) {
 		if rst := hdr.Get("X-RateLimit-Reset"); rst != "" {
 			if ts, err := strconv.ParseInt(rst, 10, 64); err == nil {
 				resetAt := time.Unix(ts, 0)
-				if resetAt.After(time.Now()) {
+				if resetAt.After(time.Now()) && resetAt.After(l.blockUntil) {
 					l.blockUntil = resetAt
 				}
 			}

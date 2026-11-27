@@ -2,6 +2,7 @@ package coinboss
 
 import (
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -23,23 +24,25 @@ func WithHTTPClient(hc *http.Client) Option {
 func WithBaseURL(u string) Option {
 	return func(c *Client) {
 		if u != "" {
-			c.baseURL = u
+			c.baseURL = strings.TrimRight(u, "/")
 		}
 	}
 }
 
-// WithTimeout sets a per-request timeout on the client's internal
-// *http.Client.
+// WithTimeout sets the timeout for each HTTP attempt. Apply it after
+// WithHTTPClient to override a custom client's timeout without mutating it.
 func WithTimeout(d time.Duration) Option {
 	return func(c *Client) {
 		if d > 0 {
-			c.httpClient.Timeout = d
+			hc := *c.httpClient
+			hc.Timeout = d
+			c.httpClient = &hc
 		}
 	}
 }
 
 // WithAPIKey sets the optional CB-API-KEY header. The public API requires
-// no key; CoinBoss issues keys for higher per-key rate tiers.
+// no key; issued keys use a separate per-key quota.
 func WithAPIKey(key string) Option {
 	return func(c *Client) { c.apiKey = key }
 }
@@ -55,8 +58,8 @@ func WithUserAgent(ua string) Option {
 
 // WithRetry configures retry behaviour for transient failures: 429
 // RATE_LIMITED (honours Retry-After), 500 INTERNAL (at most one retry),
-// 503 UPSTREAM_FAILED and 501/503 UNAVAILABLE. Client errors (4xx other
-// than 429) are never retried.
+// 503 UPSTREAM_FAILED, 501/503 UNAVAILABLE, and 502/504 gateway errors.
+// Other 4xx responses are returned immediately.
 func WithRetry(r RetryConfig) Option {
 	return func(c *Client) { c.retry = r.withDefaults() }
 }
@@ -85,6 +88,9 @@ func WithRateLimit(n int, interval time.Duration) Option {
 func WithCache(ttl time.Duration) Option {
 	return func(c *Client) {
 		if ttl > 0 {
+			if c.cache != nil {
+				c.cache.close()
+			}
 			c.cache = newResponseCache(ttl)
 		}
 	}
@@ -93,7 +99,7 @@ func WithCache(ttl time.Duration) Option {
 // RetryConfig configures automatic retries for transient failures.
 type RetryConfig struct {
 	// MaxRetries is the maximum number of retries after the initial
-	// attempt (0 disables retries; INTERNAL errors are retried at most
+	// attempt (zero or less disables retries; INTERNAL errors are retried at most
 	// once regardless).
 	MaxRetries int
 	// BaseDelay is the first backoff delay.
@@ -115,10 +121,10 @@ func defaultRetryConfig() RetryConfig {
 
 func (r RetryConfig) withDefaults() RetryConfig {
 	d := defaultRetryConfig()
-	if r.BaseDelay == 0 {
+	if r.BaseDelay <= 0 {
 		r.BaseDelay = d.BaseDelay
 	}
-	if r.MaxDelay == 0 {
+	if r.MaxDelay <= 0 {
 		r.MaxDelay = d.MaxDelay
 	}
 	if r.Jitter == 0 {

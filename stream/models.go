@@ -172,6 +172,3 @@ func (l Liquidation) Key() string {
 		strconv.FormatInt(l.Timestamp, 10),
 	}, "|")
 }
-
-// dedup is a bounded set of recently seen liquidation keys used to drop
-// duplicates between the history frame, backfill and live frames.

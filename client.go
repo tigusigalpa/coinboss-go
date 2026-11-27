@@ -1,7 +1,9 @@
 package coinboss
 
 import (
+	"errors"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -12,8 +14,8 @@ const DefaultBaseURL = "https://www.coinboss.com"
 // DefaultTimeout is the default HTTP timeout for a single request attempt.
 const DefaultTimeout = 30 * time.Second
 
-// DefaultRateLimit is the public anonymous rate limit of the CoinBoss API:
-// 1200 requests per minute per IP (or per CB-API-KEY).
+// DefaultRateLimit is the default local budget in requests per minute,
+// matching the CoinBoss public quota per anonymous IP.
 const DefaultRateLimit = 1200
 
 // Version is the SDK version, also sent as the default User-Agent suffix.
@@ -111,6 +113,11 @@ func NewClient(opts ...Option) *Client {
 	for _, opt := range opts {
 		opt(c)
 	}
+	if c.apiKey != "" {
+		hc := *c.httpClient
+		hc.CheckRedirect = protectAPIKey(hc.CheckRedirect)
+		c.httpClient = &hc
+	}
 	c.Markets = &MarketsService{client: c}
 	c.Futures = &FuturesService{client: c}
 	c.OpenInterest = &OpenInterestService{client: c}
@@ -141,11 +148,22 @@ func (c *Client) Close() error {
 	if c.cache != nil {
 		c.cache.close()
 	}
-	if t, ok := c.httpClient.Transport.(interface{ CloseIdleConnections() }); ok {
-		t.CloseIdleConnections()
-	}
+	c.httpClient.CloseIdleConnections()
 	return nil
 }
 
-// userAgentHeader returns the effective User-Agent value.
-func (c *Client) userAgentHeader() string { return c.userAgent }
+func protectAPIKey(checkRedirect func(*http.Request, []*http.Request) error) func(*http.Request, []*http.Request) error {
+	return func(req *http.Request, via []*http.Request) error {
+		origin := via[0].URL
+		if req.URL.Scheme != origin.Scheme || !strings.EqualFold(req.URL.Host, origin.Host) {
+			req.Header.Del("CB-API-KEY")
+		}
+		if checkRedirect != nil {
+			return checkRedirect(req, via)
+		}
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		return nil
+	}
+}

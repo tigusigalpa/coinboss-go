@@ -21,9 +21,10 @@ func main() {
 		// optional: shorten reconnect backoff for demos
 		coinboss.WithStreamReconnect(500*time.Millisecond, 10*time.Second),
 	)
-	defer client.Close()
+	defer func() { _ = client.Close() }()
 
-	ctx := context.Background()
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 
 	// 1. REST snapshot — the last hour of liquidation prints, >= $100k.
 	feed, err := client.Liquidations.GetFeed(ctx, &coinboss.LiquidationsFeedParams{
@@ -40,31 +41,19 @@ func main() {
 	}
 
 	// 2. Live stream — SubscribeLiquidations filters the mixed event
-	// stream down to liquidation prints only (history burst + live).
+	// stream down to liquidation prints from history, backfill and live frames.
 	liqs, err := client.Stream.SubscribeLiquidations(ctx)
 	if err != nil {
 		log.Fatalf("stream: %v", err)
 	}
 
 	fmt.Println("\n=== Live liquidation stream (Ctrl+C to stop) ===")
-	sig := make(chan os.Signal, 1)
-	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
-
-	for {
-		select {
-		case l, ok := <-liqs:
-			if !ok {
-				return // stream shut down
-			}
-			printLiq("LIVE", l.Exchange, l.Symbol, l.Side, string(l.ValueUSD), coinboss.UnixMillis(l.Timestamp))
-		case <-sig:
-			fmt.Println("\nbye.")
-			return
-		}
+	for l := range liqs {
+		printLiq("WS", l.Exchange, l.Symbol, l.Side, string(l.ValueUSD), coinboss.UnixMillis(l.Timestamp))
 	}
 }
 
 func printLiq(tag, ex, sym, side, value string, ts coinboss.UnixMillis) {
-	fmt.Printf("%s %-4s %-12s %-12s %-5s $%s  %s\n",
-		ts.Time().Format("15:04:05"), tag, ex, sym, side, value, side)
+	fmt.Printf("%s %-4s %-12s %-12s %-5s $%s\n",
+		ts.Time().Format("15:04:05"), tag, ex, sym, side, value)
 }

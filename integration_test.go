@@ -17,7 +17,7 @@ import (
 
 func liveClient(t *testing.T) *Client {
 	c := NewClient(WithTimeout(20 * time.Second))
-	t.Cleanup(func() { c.Close() })
+	t.Cleanup(func() { _ = c.Close() })
 	return c
 }
 

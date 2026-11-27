@@ -1,6 +1,7 @@
 package coinboss
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -36,9 +37,11 @@ type CallInfo struct {
 }
 
 type callInfoKey struct{}
+type bypassCacheKey struct{}
 
 // ContextWithCallInfo returns a context carrying info; after any SDK call
 // made with the returned context, info contains the response metadata.
+// Use a separate CallInfo for each concurrent call.
 func ContextWithCallInfo(ctx context.Context, info *CallInfo) context.Context {
 	return context.WithValue(ctx, callInfoKey{}, info)
 }
@@ -72,12 +75,18 @@ func (c *Client) get(ctx context.Context, path string, query url.Values, out any
 	}
 	u := c.baseURL + path
 	info := callInfoFrom(ctx)
-
-	if c.cache != nil && info != nil {
-		info.FromCache = false
+	if info != nil {
+		*info = CallInfo{}
 	}
-	if c.cache != nil {
-		if body, ok := c.cache.get(u); ok {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	cache := c.cache
+	if ctx.Value(bypassCacheKey{}) != nil {
+		cache = nil
+	}
+	if cache != nil {
+		if body, ok := cache.get(u); ok {
 			if info != nil {
 				info.FromCache = true
 			}
@@ -86,9 +95,8 @@ func (c *Client) get(ctx context.Context, path string, query url.Values, out any
 	}
 
 	var lastErr error
-	attempts := 1 + c.retry.MaxRetries
 	internalRetried := false
-	for attempt := 0; attempt < attempts; attempt++ {
+	for attempt := 0; ; attempt++ {
 		if attempt > 0 {
 			delay := c.retryDelay(attempt, lastErr)
 			if err := sleep(ctx, delay); err != nil {
@@ -98,33 +106,30 @@ func (c *Client) get(ctx context.Context, path string, query url.Values, out any
 		body, status, hdr, err := c.doOnce(ctx, u, info)
 		if err != nil {
 			lastErr = err
-			if !isRetryableErr(err) {
+			if ctx.Err() != nil || errors.Is(err, context.Canceled) || AsAPIError(err) != nil {
 				return err
 			}
-			continue
-		}
-
-		apiErr := checkEnvelope(body, status, hdr)
-		if apiErr == nil {
-			if c.cache != nil {
-				c.cache.set(u, body)
+		} else {
+			apiErr := checkEnvelope(body, status, hdr)
+			if apiErr == nil {
+				if err := decodeInto(body, out); err != nil {
+					return err
+				}
+				if cache != nil {
+					cache.set(u, body)
+				}
+				return nil
 			}
-			return decodeInto(body, out)
-		}
-
-		lastErr = apiErr
-		if !apiErr.retryable() {
-			return apiErr
-		}
-		// INTERNAL is retried at most once per the error policy.
-		if apiErr.Code == ErrCodeInternal {
-			if internalRetried {
+			lastErr = apiErr
+			if !apiErr.retryable() || (apiErr.IsInternal() && internalRetried) {
 				return apiErr
 			}
-			internalRetried = true
+			internalRetried = internalRetried || apiErr.IsInternal()
+		}
+		if attempt >= c.retry.MaxRetries {
+			return lastErr
 		}
 	}
-	return lastErr
 }
 
 // doOnce performs a single HTTP GET and returns the raw body, status code
@@ -141,7 +146,7 @@ func (c *Client) doOnce(ctx context.Context, u string, info *CallInfo) ([]byte, 
 		return nil, 0, nil, fmt.Errorf("coinboss: build request: %w", err)
 	}
 	req.Header.Set("Accept", "application/json")
-	req.Header.Set("User-Agent", c.userAgentHeader())
+	req.Header.Set("User-Agent", c.userAgent)
 	if c.apiKey != "" {
 		req.Header.Set("CB-API-KEY", c.apiKey)
 	}
@@ -152,56 +157,60 @@ func (c *Client) doOnce(ctx context.Context, u string, info *CallInfo) ([]byte, 
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
-	if err != nil {
-		return nil, resp.StatusCode, resp.Header, fmt.Errorf("coinboss: read body: %w", err)
-	}
-
 	if c.limiter != nil {
 		c.limiter.update(resp.Header)
 	}
 	if info != nil {
 		fillCallInfo(info, resp.Header)
 	}
+	const maxBodySize = 64 << 20
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBodySize+1))
+	if err != nil {
+		return nil, resp.StatusCode, resp.Header, fmt.Errorf("coinboss: read body: %w", err)
+	}
+	if len(body) > maxBodySize {
+		return nil, resp.StatusCode, resp.Header, &APIError{
+			Code: ErrCodeRequestFailed, HTTPStatus: resp.StatusCode,
+			Message: "response body exceeds 64 MiB", RequestID: resp.Header.Get("X-Request-Id"),
+		}
+	}
 	return body, resp.StatusCode, resp.Header, nil
 }
 
-// checkEnvelope validates the CoinBoss response envelope: the top-level
-// "success" flag is authoritative — some legacy endpoints return HTTP 200
-// with {"success": false, "code": "REQUEST_FAILED"}.
+// checkEnvelope checks the HTTP status and the optional success flag.
 func checkEnvelope(body []byte, status int, hdr http.Header) *APIError {
 	var env envelope
-	if err := json.Unmarshal(body, &env); err != nil {
-		return &APIError{
-			Code:       ErrCodeInternal,
-			HTTPStatus: status,
-			Message:    fmt.Sprintf("invalid JSON response: %v", err),
-			RequestID:  hdr.Get("X-Request-Id"),
-		}
+	jsonErr := json.Unmarshal(body, &env)
+	if jsonErr == nil && bytes.Equal(bytes.TrimSpace(body), []byte("null")) {
+		jsonErr = errors.New("expected a JSON object")
 	}
-	if env.Success == nil {
-		// No envelope flag (e.g. /api/health): the HTTP status decides.
-		if status >= 200 && status < 300 {
-			return nil
-		}
-		return &APIError{
-			Code:       codeForStatus(status),
-			HTTPStatus: status,
-			Message:    strings.TrimSpace(string(body)),
-			RequestID:  hdr.Get("X-Request-Id"),
-		}
-	}
-	if *env.Success {
+	successStatus := status >= 200 && status < 300
+	if successStatus && jsonErr == nil && (env.Success == nil || *env.Success) {
 		return nil
 	}
-	code := env.Code
-	if code == "" {
-		code = codeForStatus(status)
+
+	code := codeForStatus(status)
+	var message string
+	if !successStatus {
+		message = http.StatusText(status)
+	}
+	if jsonErr != nil {
+		message = fmt.Sprintf("invalid JSON response: %v", jsonErr)
+		if successStatus {
+			code = ErrCodeInternal
+		}
+	} else {
+		if env.Code != "" {
+			code = env.Code
+		}
+		if env.Error != "" {
+			message = env.Error
+		}
 	}
 	ae := &APIError{
 		Code:       code,
 		HTTPStatus: status,
-		Message:    env.Error,
+		Message:    message,
 		RequestID:  env.RequestID,
 		Param:      env.Param,
 	}
@@ -209,11 +218,7 @@ func checkEnvelope(body []byte, status int, hdr http.Header) *APIError {
 		ae.RequestID = hdr.Get("X-Request-Id")
 	}
 	if code == ErrCodeRateLimited {
-		if ra := hdr.Get("Retry-After"); ra != "" {
-			if f, err := strconv.ParseFloat(ra, 64); err == nil {
-				ae.RetryAfter = f
-			}
-		}
+		ae.RetryAfter = retryAfterSeconds(hdr.Get("Retry-After"), time.Now())
 	}
 	return ae
 }
@@ -234,36 +239,52 @@ func codeForStatus(status int) ErrorCode {
 		return ErrCodeRateLimited
 	case 500:
 		return ErrCodeInternal
+	case 502, 504:
+		return ErrCodeUpstreamFailed
 	case 501, 503:
 		return ErrCodeUnavailable
 	}
 	return ErrCodeRequestFailed
 }
 
+func retryAfterSeconds(value string, now time.Time) float64 {
+	value = strings.TrimSpace(value)
+	if seconds, err := strconv.ParseFloat(value, 64); err == nil && seconds >= 0 && !math.IsInf(seconds, 0) {
+		return seconds
+	}
+	if date, err := http.ParseTime(value); err == nil {
+		return max(0, date.Sub(now).Seconds())
+	}
+	return 0
+}
+
 // retryDelay computes the sleep before the next attempt: exponential
 // backoff with jitter, overridden by Retry-After on 429 responses.
 func (c *Client) retryDelay(attempt int, lastErr error) time.Duration {
 	if ae, ok := lastErr.(*APIError); ok && ae.Code == ErrCodeRateLimited && ae.RetryAfter > 0 {
-		return time.Duration(ae.RetryAfter*float64(time.Second)) + jitter(c.retry.BaseDelay, c.retry.Jitter)
+		delay := durationFromFloat(ae.RetryAfter * float64(time.Second))
+		return delay + min(jitter(c.retry.BaseDelay, c.retry.Jitter), math.MaxInt64-delay)
 	}
 	d := float64(c.retry.BaseDelay) * math.Pow(2, float64(attempt-1))
 	if d > float64(c.retry.MaxDelay) {
 		d = float64(c.retry.MaxDelay)
 	}
-	return time.Duration(d) + jitter(time.Duration(d), c.retry.Jitter)
+	delay := durationFromFloat(d)
+	return delay + min(jitter(delay, c.retry.Jitter), math.MaxInt64-delay)
 }
 
 func jitter(base time.Duration, frac float64) time.Duration {
-	if frac <= 0 {
+	if !(frac > 0) || math.IsInf(frac, 0) {
 		return 0
 	}
-	return time.Duration(rand.Float64() * frac * float64(base))
+	return durationFromFloat(rand.Float64() * frac * float64(base))
 }
 
-func isRetryableErr(err error) bool {
-	// Transport-level failures (timeouts, resets) are worth retrying;
-	// context cancellation is not.
-	return !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded)
+func durationFromFloat(ns float64) time.Duration {
+	if ns >= float64(math.MaxInt64) {
+		return math.MaxInt64
+	}
+	return time.Duration(ns)
 }
 
 func sleep(ctx context.Context, d time.Duration) error {
@@ -288,15 +309,14 @@ func decodeInto(body []byte, out any) error {
 }
 
 func fillCallInfo(info *CallInfo, hdr http.Header) {
-	info.RequestID = hdr.Get("X-Request-Id")
-	info.CacheStatus = hdr.Get("X-Cache")
-	if v := hdr.Get("X-RateLimit-Limit"); v != "" {
-		info.RateLimitLimit, _ = strconv.Atoi(v)
-	}
-	if v := hdr.Get("X-RateLimit-Remaining"); v != "" {
-		info.RateLimitRemaining, _ = strconv.Atoi(v)
-	}
-	if v := hdr.Get("X-RateLimit-Reset"); v != "" {
-		info.RateLimitReset, _ = strconv.ParseInt(v, 10, 64)
+	limit, _ := strconv.Atoi(hdr.Get("X-RateLimit-Limit"))
+	remaining, _ := strconv.Atoi(hdr.Get("X-RateLimit-Remaining"))
+	reset, _ := strconv.ParseInt(hdr.Get("X-RateLimit-Reset"), 10, 64)
+	*info = CallInfo{
+		RequestID:          hdr.Get("X-Request-Id"),
+		RateLimitLimit:     limit,
+		RateLimitRemaining: remaining,
+		RateLimitReset:     reset,
+		CacheStatus:        hdr.Get("X-Cache"),
 	}
 }

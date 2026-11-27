@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -39,7 +40,7 @@ func newWSTestServer(t *testing.T) *wsTestServer {
 			s.accept <- nc
 		}
 	}()
-	t.Cleanup(func() { ln.Close() })
+	t.Cleanup(func() { _ = ln.Close() })
 	return s
 }
 
@@ -64,9 +65,11 @@ func (s *wsTestServer) handshake(t *testing.T) net.Conn {
 	key := req.Header.Get("Sec-WebSocket-Key")
 	sum := sha1.Sum([]byte(key + wsGUID))
 	accept := base64.StdEncoding.EncodeToString(sum[:])
-	fmt.Fprintf(nc, "HTTP/1.1 101 Switching Protocols\r\n"+
+	if _, err := fmt.Fprintf(nc, "HTTP/1.1 101 Switching Protocols\r\n"+
 		"Upgrade: websocket\r\nConnection: Upgrade\r\n"+
-		"Sec-WebSocket-Accept: %s\r\n\r\n", accept)
+		"Sec-WebSocket-Accept: %s\r\n\r\n", accept); err != nil {
+		t.Fatalf("write handshake: %v", err)
+	}
 	s.conn, s.br = nc, br
 	return nc
 }
@@ -111,15 +114,21 @@ func (s *wsTestServer) readClientFrame(t *testing.T) (byte, []byte) {
 	n := int(hdr[1] & 0x7F)
 	if n == 126 {
 		var ext [2]byte
-		io.ReadFull(s.br, ext[:])
+		if _, err := io.ReadFull(s.br, ext[:]); err != nil {
+			t.Fatal(err)
+		}
 		n = int(binary.BigEndian.Uint16(ext[:]))
 	}
 	var mask [4]byte
 	if masked {
-		io.ReadFull(s.br, mask[:])
+		if _, err := io.ReadFull(s.br, mask[:]); err != nil {
+			t.Fatal(err)
+		}
 	}
 	payload := make([]byte, n)
-	io.ReadFull(s.br, payload)
+	if _, err := io.ReadFull(s.br, payload); err != nil {
+		t.Fatal(err)
+	}
 	if masked {
 		for i := range payload {
 			payload[i] ^= mask[i%4]
@@ -166,6 +175,72 @@ func TestConnReadText(t *testing.T) {
 	}
 	if ev.Type != EventPrice || ev.Price == nil || ev.Price.Symbol != "BTCUSDT" || ev.Price.Price != 95000.5 {
 		t.Fatalf("bad event: %+v", ev)
+	}
+}
+
+func TestUpgradeHandshakePreservesBufferedFrame(t *testing.T) {
+	local, peer := net.Pipe()
+	t.Cleanup(func() { _ = local.Close() })
+	t.Cleanup(func() { _ = peer.Close() })
+	_ = local.SetDeadline(time.Now().Add(2 * time.Second))
+	_ = peer.SetDeadline(time.Now().Add(2 * time.Second))
+	completed := make(chan error, 1)
+	go func() {
+		req, err := http.ReadRequest(bufio.NewReader(peer))
+		if err != nil {
+			completed <- err
+			return
+		}
+		if req.URL.RequestURI() != "/ws?market=futures" || req.Host != "coinboss.test" {
+			completed <- fmt.Errorf("unexpected handshake: %s %s", req.Host, req.URL)
+			return
+		}
+		key := req.Header.Get("Sec-WebSocket-Key")
+		sum := sha1.Sum([]byte(key + wsGUID))
+		payload := `{"type":"price","symbol":"BTCUSDT","price":95000}`
+		_, err = fmt.Fprintf(peer, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"+
+			"Connection: keep-alive, Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n%s%s",
+			base64.StdEncoding.EncodeToString(sum[:]), []byte{0x81, byte(len(payload))}, payload)
+		completed <- err
+	}()
+	br, err := upgradeConn(local, &url.URL{Scheme: "ws", Host: "coinboss.test", Path: "/ws", RawQuery: "market=futures"})
+	if err != nil {
+		t.Fatalf("upgrade: %v", err)
+	}
+	cn := &Conn{nc: &conn{nc: local, br: br}}
+	ev, err := cn.Next()
+	if err != nil || ev.Type != EventPrice || ev.Price.Symbol != "BTCUSDT" {
+		t.Fatalf("first event: %v, %v", ev, err)
+	}
+	if err := <-completed; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestConnCloseUnblocksRead(t *testing.T) {
+	local, peer := net.Pipe()
+	t.Cleanup(func() { _ = local.Close() })
+	t.Cleanup(func() { _ = peer.Close() })
+	go func() { _, _ = io.Copy(io.Discard, peer) }()
+	cn := &Conn{nc: &conn{nc: local, br: bufio.NewReader(local)}}
+	done := make(chan error, 1)
+	go func() {
+		_, err := cn.Next()
+		done <- err
+	}()
+	if err := cn.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := cn.Close(); err != nil {
+		t.Fatalf("repeated close: %v", err)
+	}
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("read succeeded after closing connection")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("read stayed blocked after closing connection")
 	}
 }
 

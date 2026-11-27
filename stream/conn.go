@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -21,15 +22,21 @@ import (
 // push-only: the client never sends data frames, so only masked control
 // frames (pong, close, ping) are written.
 type conn struct {
-	nc net.Conn
-	br *bufio.Reader
+	nc        net.Conn
+	br        *bufio.Reader
+	writeMu   sync.Mutex
+	closeOnce sync.Once
+	closeErr  error
 }
 
 const wsGUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+const maxMessageSize = 16 << 20
 
 // dialConn performs the TCP/TLS connect and the WebSocket opening
 // handshake, returning a ready connection.
 func dialConn(ctx context.Context, rawURL string, handshakeTimeout time.Duration) (*conn, error) {
+	ctx, cancel := context.WithTimeout(ctx, handshakeTimeout)
+	defer cancel()
 	u, err := url.Parse(rawURL)
 	if err != nil {
 		return nil, fmt.Errorf("coinboss stream: bad url: %w", err)
@@ -49,62 +56,86 @@ func dialConn(ctx context.Context, rawURL string, handshakeTimeout time.Duration
 		return nil, fmt.Errorf("coinboss stream: unsupported scheme %q", u.Scheme)
 	}
 
-	d := &net.Dialer{Timeout: handshakeTimeout}
+	d := &net.Dialer{}
 	addr := net.JoinHostPort(host, port)
 	var nc net.Conn
 	if u.Scheme == "wss" {
-		nc, err = tls.DialWithDialer(d, "tcp", addr, &tls.Config{ServerName: host})
+		tlsDialer := &tls.Dialer{NetDialer: d, Config: &tls.Config{ServerName: host}}
+		nc, err = tlsDialer.DialContext(ctx, "tcp", addr)
 	} else {
 		nc, err = d.DialContext(ctx, "tcp", addr)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("coinboss stream: dial %s: %w", addr, err)
 	}
-	_ = nc.SetDeadline(time.Now().Add(handshakeTimeout))
-
-	key := make([]byte, 16)
-	if _, err := rand.Read(key); err != nil {
-		nc.Close()
+	deadline, _ := ctx.Deadline()
+	_ = nc.SetDeadline(deadline)
+	stop := context.AfterFunc(ctx, func() { _ = nc.Close() })
+	br, err := upgradeConn(nc, u)
+	stop()
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		err = ctxErr
+	}
+	if err != nil {
+		_ = nc.Close()
 		return nil, err
 	}
+	_ = nc.SetDeadline(time.Time{})
+	return &conn{nc: nc, br: br}, nil
+}
+
+func upgradeConn(nc net.Conn, u *url.URL) (*bufio.Reader, error) {
+	key := make([]byte, 16)
+	if _, err := rand.Read(key); err != nil {
+		return nil, err
+	}
+	encodedKey := base64.StdEncoding.EncodeToString(key)
 	path := u.RequestURI()
 	if path == "" {
 		path = "/"
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "GET %s HTTP/1.1\r\n", path)
-	fmt.Fprintf(&b, "Host: %s\r\n", net.JoinHostPort(host, port))
+	fmt.Fprintf(&b, "Host: %s\r\n", u.Host)
 	b.WriteString("Upgrade: websocket\r\n")
 	b.WriteString("Connection: Upgrade\r\n")
-	fmt.Fprintf(&b, "Sec-WebSocket-Key: %s\r\n", base64.StdEncoding.EncodeToString(key))
+	fmt.Fprintf(&b, "Sec-WebSocket-Key: %s\r\n", encodedKey)
 	b.WriteString("Sec-WebSocket-Version: 13\r\n")
 	b.WriteString("User-Agent: coinboss-go\r\n")
 	b.WriteString("\r\n")
 	if _, err := nc.Write([]byte(b.String())); err != nil {
-		nc.Close()
 		return nil, fmt.Errorf("coinboss stream: handshake write: %w", err)
 	}
 
 	br := bufio.NewReader(nc)
 	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodGet})
 	if err != nil {
-		nc.Close()
 		return nil, fmt.Errorf("coinboss stream: handshake read: %w", err)
 	}
-	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusSwitchingProtocols {
-		nc.Close()
 		return nil, fmt.Errorf("coinboss stream: handshake failed: HTTP %d", resp.StatusCode)
 	}
-	sum := sha1.Sum([]byte(base64.StdEncoding.EncodeToString(key) + wsGUID))
+	if !headerHasToken(resp.Header, "Upgrade", "websocket") || !headerHasToken(resp.Header, "Connection", "upgrade") {
+		return nil, fmt.Errorf("coinboss stream: missing WebSocket upgrade headers")
+	}
+	sum := sha1.Sum([]byte(encodedKey + wsGUID))
 	want := base64.StdEncoding.EncodeToString(sum[:])
-	if !strings.EqualFold(resp.Header.Get("Sec-WebSocket-Accept"), want) {
-		nc.Close()
+	if resp.Header.Get("Sec-WebSocket-Accept") != want {
 		return nil, fmt.Errorf("coinboss stream: bad Sec-WebSocket-Accept")
 	}
 
-	_ = nc.SetDeadline(time.Time{})
-	return &conn{nc: nc, br: br}, nil
+	return br, nil
+}
+
+func headerHasToken(h http.Header, key, want string) bool {
+	for _, value := range h.Values(key) {
+		for _, token := range strings.Split(value, ",") {
+			if strings.EqualFold(strings.TrimSpace(token), want) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 const (
@@ -135,9 +166,12 @@ func (c *conn) readMessage() ([]byte, error) {
 		case opPong:
 			continue
 		case opClose:
-			_ = c.writeControl(opClose, nil)
+			_ = c.closeWithPayload(payload)
 			return nil, io.EOF
 		case opText, opBinary, opContinuation:
+			if len(payload) > maxMessageSize-len(msg) {
+				return nil, fmt.Errorf("coinboss stream: message exceeds 16 MiB")
+			}
 			msg = append(msg, payload...)
 			if fin {
 				return msg, nil
@@ -171,7 +205,7 @@ func (c *conn) readFrame() (fin bool, op byte, payload []byte, err error) {
 		}
 		n = binary.BigEndian.Uint64(ext[:])
 	}
-	if n > 16<<20 {
+	if n > maxMessageSize {
 		err = fmt.Errorf("coinboss stream: frame too large (%d bytes)", n)
 		return
 	}
@@ -222,6 +256,11 @@ func (c *conn) writeFrame(op byte, payload []byte) error {
 }
 
 func (c *conn) writeControl(op byte, payload []byte) error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	if err := c.nc.SetWriteDeadline(time.Now().Add(time.Second)); err != nil {
+		return err
+	}
 	if len(payload) > 125 {
 		payload = payload[:125]
 	}
@@ -233,8 +272,15 @@ func (c *conn) ping() error { return c.writeControl(opPing, nil) }
 
 // close sends a close frame and closes the TCP connection.
 func (c *conn) close() error {
-	_ = c.writeControl(opClose, nil)
-	return c.nc.Close()
+	return c.closeWithPayload(nil)
+}
+
+func (c *conn) closeWithPayload(payload []byte) error {
+	c.closeOnce.Do(func() {
+		_ = c.writeControl(opClose, payload)
+		c.closeErr = c.nc.Close()
+	})
+	return c.closeErr
 }
 
 // setReadDeadline arms the read deadline; zero clears it.

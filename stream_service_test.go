@@ -39,7 +39,7 @@ func newWSServer(t *testing.T) *wsServer {
 			s.accept <- nc
 		}
 	}()
-	t.Cleanup(func() { ln.Close() })
+	t.Cleanup(func() { _ = ln.Close() })
 	return s
 }
 
@@ -91,7 +91,7 @@ func (s *wsServer) send(t *testing.T, payload string) {
 	}
 }
 
-func (s *wsServer) drop() { s.conn.Close() }
+func (s *wsServer) drop() { _ = s.conn.Close() }
 func (s *wsServer) url() string {
 	return "ws://" + s.ln.Addr().String() + "/ws"
 }
@@ -126,7 +126,7 @@ func TestStreamReconnectBackfill(t *testing.T) {
 		WithStreamURL(srv.url()),
 		WithStreamReconnect(5*time.Millisecond, 20*time.Millisecond),
 	)
-	defer c.Close()
+	defer func() { _ = c.Close() }()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -196,7 +196,7 @@ func TestStreamSubscribeLiquidations(t *testing.T) {
 	srv := newWSServer(t)
 	c := NewClient(WithStreamURL(srv.url()),
 		WithStreamReconnect(5*time.Millisecond, 20*time.Millisecond))
-	defer c.Close()
+	defer func() { _ = c.Close() }()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -220,6 +220,56 @@ func TestStreamSubscribeLiquidations(t *testing.T) {
 			_ = l
 		case <-ctx.Done():
 			t.Fatalf("timed out after %d prints", got)
+		}
+	}
+	cancel()
+	select {
+	case _, ok := <-liqs:
+		if ok {
+			t.Fatal("unexpected liquidation after cancellation")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("idle subscription stayed open after cancellation")
+	}
+}
+
+func TestStreamBackfillUsesFreshFeed(t *testing.T) {
+	calls := 0
+	c := NewClient(WithCache(time.Minute), WithHTTPClient(&http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Path != "/api/liquidations/feed" || req.URL.Query().Get("limit") != "1000" {
+				t.Fatalf("unexpected request: %s", req.URL)
+			}
+			calls++
+			rows := liqFrame(1, 1000)
+			if calls > 1 {
+				rows += "," + liqFrame(3, 2000) + "," + liqFrame(2, 1000)
+			}
+			return stubResponse(http.StatusOK, `{"success":true,"data":[`+rows+`]}`), nil
+		}),
+	}))
+	t.Cleanup(func() { _ = c.Close() })
+	info := CallInfo{}
+	ctx := ContextWithCallInfo(context.Background(), &info)
+	_, err := c.Liquidations.GetFeed(ctx, &LiquidationsFeedParams{Range: "1h", Limit: 1000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	info.RequestID = "original-request"
+	out := make(chan stream.Event, 4)
+	sup := newSupervisor(c.Stream, out)
+	sup.emit(ctx, &stream.Event{Type: stream.EventLiquidation, Liquidation: &stream.Liquidation{
+		Exchange: "binance", ID: 1, Timestamp: 1000,
+	}})
+	<-out
+	sup.backfill(ctx)
+	if calls != 2 || len(out) != 2 || info.RequestID != "original-request" {
+		t.Fatalf("backfill requests=%d events=%d info=%+v", calls, len(out), info)
+	}
+	for _, id := range []int64{2, 3} {
+		event := <-out
+		if event.Type != stream.EventBackfill || event.Liquidation.ID != id {
+			t.Fatalf("wanted backfilled ID %d, got %+v", id, event)
 		}
 	}
 }

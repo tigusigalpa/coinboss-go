@@ -115,6 +115,9 @@ func (e *APIError) IsRequestFailed() bool { return e.IsCode(ErrCodeRequestFailed
 // retryable reports whether this error is worth retrying per
 // https://www.coinboss.com/api-docs/errors.
 func (e *APIError) retryable() bool {
+	if e.HTTPStatus >= 400 && e.HTTPStatus < 500 && e.HTTPStatus != 429 {
+		return false
+	}
 	switch e.Code {
 	case ErrCodeRateLimited, ErrCodeInternal, ErrCodeUpstreamFailed, ErrCodeUnavailable:
 		return true

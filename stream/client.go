@@ -69,22 +69,22 @@ func New(opts ...Option) *Client {
 // URL returns the configured WebSocket URL.
 func (c *Client) URL() string { return c.url }
 
-// Conn is one established WebSocket connection. It is not safe for
-// concurrent use; run a single reader goroutine.
+// Conn is one established WebSocket connection. Use a single goroutine
+// for Next. Close may run concurrently to interrupt the reader.
 type Conn struct {
-	c           *Client
 	nc          *conn
 	readTimeout time.Duration
 }
 
 // Connect establishes one WebSocket connection and performs the opening
-// handshake. The returned Conn delivers events via Next.
+// handshake using ctx. The returned Conn delivers events via Next and
+// stays open until closed or disconnected.
 func (c *Client) Connect(ctx context.Context) (*Conn, error) {
 	nc, err := dialConn(ctx, c.url, c.handshakeTimeout)
 	if err != nil {
 		return nil, err
 	}
-	return &Conn{c: c, nc: nc, readTimeout: c.readTimeout}, nil
+	return &Conn{nc: nc, readTimeout: c.readTimeout}, nil
 }
 
 // Next blocks until the next stream event arrives, the read deadline

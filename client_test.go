@@ -2,12 +2,14 @@ package coinboss
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strconv"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -17,17 +19,19 @@ import (
 type testServer struct {
 	srv      *httptest.Server
 	requests int32
+	mu       sync.Mutex
 	lastQ    url.Values
 	lastPath string
-	handler  http.HandlerFunc
 }
 
 func newTestServer(t *testing.T, handler http.HandlerFunc) *testServer {
-	ts := &testServer{handler: handler}
+	ts := &testServer{}
 	ts.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		atomic.AddInt32(&ts.requests, 1)
+		ts.mu.Lock()
 		ts.lastQ = r.URL.Query()
 		ts.lastPath = r.URL.EscapedPath()
+		ts.mu.Unlock()
 		handler(w, r)
 	}))
 	t.Cleanup(ts.srv.Close)
@@ -37,13 +41,14 @@ func newTestServer(t *testing.T, handler http.HandlerFunc) *testServer {
 func testClient(t *testing.T, ts *testServer, opts ...Option) *Client {
 	opts = append([]Option{WithBaseURL(ts.srv.URL), WithRateLimit(0, 0)}, opts...)
 	c := NewClient(opts...)
-	t.Cleanup(func() { c.Close() })
+	t.Cleanup(func() { _ = c.Close() })
 	return c
 }
 
-func okJSON(v any) string {
-	b, _ := json.Marshal(v)
-	return string(b)
+func (ts *testServer) lastRequest() (string, url.Values) {
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	return ts.lastPath, ts.lastQ
 }
 
 func TestEnvelopeSuccess(t *testing.T) {
@@ -132,7 +137,7 @@ func TestErrorCodes(t *testing.T) {
 			})
 			c := NewClient(WithBaseURL(ts.srv.URL), WithRateLimit(0, 0),
 				WithRetry(RetryConfig{MaxRetries: 0}))
-			defer c.Close()
+			defer func() { _ = c.Close() }()
 
 			var out map[string]any
 			err := c.get(context.Background(), "/api/x", nil, &out)
@@ -162,7 +167,7 @@ func TestNoRetryOn4xx(t *testing.T) {
 	})
 	c := NewClient(WithBaseURL(ts.srv.URL), WithRateLimit(0, 0),
 		WithRetry(RetryConfig{MaxRetries: 5, BaseDelay: time.Millisecond}))
-	defer c.Close()
+	defer func() { _ = c.Close() }()
 
 	var out map[string]any
 	_ = c.get(context.Background(), "/api/x", nil, &out)
@@ -185,7 +190,7 @@ func TestRetryRateLimitedHonoursRetryAfter(t *testing.T) {
 	})
 	c := NewClient(WithBaseURL(ts.srv.URL), WithRateLimit(0, 0),
 		WithRetry(RetryConfig{MaxRetries: 2, BaseDelay: time.Millisecond}))
-	defer c.Close()
+	defer func() { _ = c.Close() }()
 
 	var out map[string]any
 	if err := c.get(context.Background(), "/api/x", nil, &out); err != nil {
@@ -225,7 +230,7 @@ func TestRetryUpstreamAndUnavailable(t *testing.T) {
 		if got := atomic.LoadInt32(&calls); got != failFor+1 {
 			t.Fatalf("%s: requests=%d, want %d", tc.code, got, failFor+1)
 		}
-		c.Close()
+		_ = c.Close()
 	}
 }
 
@@ -238,7 +243,7 @@ func TestRetryInternalAtMostOnce(t *testing.T) {
 	})
 	c := NewClient(WithBaseURL(ts.srv.URL), WithRateLimit(0, 0),
 		WithRetry(RetryConfig{MaxRetries: 5, BaseDelay: time.Millisecond}))
-	defer c.Close()
+	defer func() { _ = c.Close() }()
 	var out map[string]any
 	if err := c.get(context.Background(), "/api/x", nil, &out); err == nil {
 		t.Fatal("expected error")
@@ -255,7 +260,7 @@ func TestRetryExhaustionReturnsLastError(t *testing.T) {
 	})
 	c := NewClient(WithBaseURL(ts.srv.URL), WithRateLimit(0, 0),
 		WithRetry(RetryConfig{MaxRetries: 2, BaseDelay: time.Millisecond}))
-	defer c.Close()
+	defer func() { _ = c.Close() }()
 	var out map[string]any
 	err := c.get(context.Background(), "/api/x", nil, &out)
 	ae := AsAPIError(err)
@@ -283,15 +288,18 @@ func TestContextCancel(t *testing.T) {
 }
 
 func TestHeadersSent(t *testing.T) {
-	var gotKey, gotUA string
+	headers := make(chan http.Header, 1)
 	ts := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
-		gotKey = r.Header.Get("CB-API-KEY")
-		gotUA = r.Header.Get("User-Agent")
+		headers <- r.Header.Clone()
 		_, _ = w.Write([]byte(`{"success":true}`))
 	})
 	c := testClient(t, ts, WithAPIKey("k-1"), WithUserAgent("ua/1.0"))
 	var out map[string]any
-	_ = c.get(context.Background(), "/api/x", nil, &out)
+	if err := c.get(context.Background(), "/api/x", nil, &out); err != nil {
+		t.Fatal(err)
+	}
+	header := <-headers
+	gotKey, gotUA := header.Get("CB-API-KEY"), header.Get("User-Agent")
 	if gotKey != "k-1" || gotUA != "ua/1.0" {
 		t.Fatalf("headers: key=%q ua=%q", gotKey, gotUA)
 	}
@@ -337,7 +345,6 @@ func TestEncodeQuery(t *testing.T) {
 		Flag   bool    `url:"flag"`
 		Skip   string  `url:"skip"`
 		Unused string  `url:"-"`
-		hidden string  `url:"hidden"`
 	}
 	q, err := encodeQuery(&p{Coin: "BTC", Limit: 10, Min: 0.5, Flag: true})
 	if err != nil {
@@ -346,8 +353,8 @@ func TestEncodeQuery(t *testing.T) {
 	if q.Get("coin") != "BTC" || q.Get("limit") != "10" || q.Get("min") != "0.5" || q.Get("flag") != "true" {
 		t.Fatalf("bad query: %v", q)
 	}
-	if q.Has("skip") || q.Has("hidden") || q.Has("Unused") {
-		t.Fatalf("zero/hidden fields must be skipped: %v", q)
+	if q.Has("skip") || q.Has("Unused") {
+		t.Fatalf("zero/ignored fields must be skipped: %v", q)
 	}
 	// nil params
 	q, err = encodeQuery(nil)
@@ -397,5 +404,137 @@ func TestAPIErrorHelpers(t *testing.T) {
 	}
 	if newParamError("coin").Error() == "" {
 		t.Fatal("param error")
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+func stubResponse(status int, body string) *http.Response {
+	return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}
+}
+
+func TestHTTPStatusFallback(t *testing.T) {
+	for _, tc := range []struct {
+		status    int
+		body      string
+		code      ErrorCode
+		retries   int
+		wantCalls int
+	}{
+		{http.StatusNotFound, `<html>Not found</html>`, ErrCodeNotFound, 2, 1},
+		{http.StatusServiceUnavailable, `{"success":true}`, ErrCodeUnavailable, -1, 1},
+		{http.StatusBadGateway, `<html>Bad gateway</html>`, ErrCodeUpstreamFailed, 1, 2},
+		{http.StatusTooManyRequests, `{}`, ErrCodeRateLimited, 0, 1},
+		{http.StatusOK, `null`, ErrCodeInternal, 0, 1},
+	} {
+		calls := 0
+		c := NewClient(WithRetry(RetryConfig{MaxRetries: tc.retries, BaseDelay: time.Millisecond}), WithHTTPClient(&http.Client{
+			Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				calls++
+				resp := stubResponse(tc.status, tc.body)
+				resp.Header.Set("X-Request-Id", "cb-1")
+				resp.Header.Set("Retry-After", time.Now().Add(time.Minute).UTC().Format(http.TimeFormat))
+				return resp, nil
+			}),
+		}))
+		t.Cleanup(func() { _ = c.Close() })
+		_, err := c.Meta.Health(context.Background())
+		ae := AsAPIError(err)
+		if calls != tc.wantCalls || ae == nil || ae.Code != tc.code || ae.RequestID != "cb-1" {
+			t.Fatalf("HTTP %d: got %v after %d calls", tc.status, err, calls)
+		}
+		if tc.code == ErrCodeRateLimited && ae.RetryAfter < 55 {
+			t.Fatalf("HTTP-date Retry-After was ignored: %v", ae.RetryAfter)
+		}
+	}
+}
+
+func TestRetryAttemptTimeout(t *testing.T) {
+	calls := 0
+	c := NewClient(WithRetry(RetryConfig{MaxRetries: 1, BaseDelay: time.Millisecond}), WithHTTPClient(&http.Client{
+		Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			calls++
+			if calls == 1 {
+				return nil, context.DeadlineExceeded
+			}
+			return stubResponse(http.StatusOK, `{"status":"ok"}`), nil
+		}),
+	}))
+	t.Cleanup(func() { _ = c.Close() })
+	if _, err := c.Meta.Health(context.Background()); err != nil || calls != 2 {
+		t.Fatalf("attempt timeout: got %v after %d calls", err, calls)
+	}
+}
+
+func TestResponseCacheRejectsFailedDecode(t *testing.T) {
+	calls := 0
+	httpClient := &http.Client{Timeout: time.Second, Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		calls++
+		if req.URL.Path != "/api/health" {
+			t.Fatalf("unexpected path %q", req.URL.Path)
+		}
+		if calls == 1 {
+			return stubResponse(http.StatusOK, `{"status":[]}`), nil
+		}
+		resp := stubResponse(http.StatusOK, `{"status":"ok"}`)
+		resp.Header.Set("X-Request-Id", "cb-fresh")
+		return resp, nil
+	})}
+	c := NewClient(WithHTTPClient(httpClient), WithTimeout(time.Minute), WithCache(time.Minute), WithBaseURL("https://coinboss.test/"))
+	t.Cleanup(func() { _ = c.Close() })
+	if httpClient.Timeout != time.Second {
+		t.Fatalf("caller HTTP timeout changed to %v", httpClient.Timeout)
+	}
+	var info CallInfo
+	ctx := ContextWithCallInfo(context.Background(), &info)
+	if _, err := c.Meta.Health(ctx); err == nil {
+		t.Fatal("expected a response type error")
+	}
+	if out, err := c.Meta.Health(ctx); err != nil || out.Status != "ok" || info.RequestID != "cb-fresh" {
+		t.Fatalf("fresh response: %v, %v, %+v", out, err, info)
+	}
+	if _, err := c.Meta.Health(ctx); err != nil || !info.FromCache || info.RequestID != "" || calls != 2 {
+		t.Fatalf("cached response: %v, %+v, calls=%d", err, info, calls)
+	}
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := c.Meta.Health(cancelled); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled cache hit: %v", err)
+	}
+}
+
+func TestAPIKeyScopedToRedirectOrigin(t *testing.T) {
+	transport := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		key := req.Header.Get("CB-API-KEY")
+		switch req.URL.Host {
+		case "coinboss.test":
+			if key != "sdk-test-key" {
+				t.Fatal("missing API key on original origin")
+			}
+			if req.URL.Path == "/api/health" {
+				resp := stubResponse(http.StatusFound, "")
+				resp.Header.Set("Location", "/redirect")
+				return resp, nil
+			}
+			resp := stubResponse(http.StatusFound, "")
+			resp.Header.Set("Location", "https://other.test/health")
+			return resp, nil
+		case "other.test":
+			if key != "" {
+				t.Fatal("API key sent outside the original origin")
+			}
+			return stubResponse(http.StatusOK, `{"status":"ok"}`), nil
+		default:
+			t.Fatalf("unexpected host: %s", req.URL.Host)
+			return nil, io.EOF
+		}
+	})
+	c := NewClient(WithBaseURL("https://coinboss.test"), WithAPIKey("sdk-test-key"),
+		WithHTTPClient(&http.Client{Transport: transport}))
+	t.Cleanup(func() { _ = c.Close() })
+	if _, err := c.Meta.Health(context.Background()); err != nil {
+		t.Fatal(err)
 	}
 }

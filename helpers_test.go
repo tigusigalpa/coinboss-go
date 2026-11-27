@@ -81,7 +81,7 @@ func TestOptionCoverage(t *testing.T) {
 		WithTimeout(3*time.Second),
 		WithStreamBackfill(false),
 	)
-	defer c.Close()
+	defer func() { _ = c.Close() }()
 	if c.httpClient.Timeout != 3*time.Second {
 		t.Fatalf("timeout: %v", c.httpClient.Timeout)
 	}
@@ -98,7 +98,7 @@ func TestSubscribePricesStreams(t *testing.T) {
 	srv := newWSServer(t)
 	c := NewClient(WithStreamURL(srv.url()),
 		WithStreamReconnect(5*time.Millisecond, 20*time.Millisecond))
-	defer c.Close()
+	defer func() { _ = c.Close() }()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

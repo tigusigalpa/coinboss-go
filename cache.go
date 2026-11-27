@@ -12,6 +12,7 @@ type responseCache struct {
 	ttl   time.Duration
 	items map[string]cacheItem
 	done  chan struct{}
+	stop  sync.Once
 }
 
 type cacheItem struct {
@@ -46,11 +47,7 @@ func (c *responseCache) set(key string, body []byte) {
 }
 
 func (c *responseCache) close() {
-	select {
-	case <-c.done:
-	default:
-		close(c.done)
-	}
+	c.stop.Do(func() { close(c.done) })
 }
 
 func (c *responseCache) janitor() {

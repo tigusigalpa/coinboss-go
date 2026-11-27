@@ -3,6 +3,7 @@ package coinboss
 import (
 	"context"
 	"net/http"
+	"sync/atomic"
 	"testing"
 )
 
@@ -81,12 +82,13 @@ func TestGeneratedMethodsURLRequest(t *testing.T) {
 		if err := tc.call(); err != nil {
 			t.Fatalf("%s: %v", tc.name, err)
 		}
-		if ts.lastPath != tc.wantPath {
-			t.Fatalf("%s: path=%q want %q", tc.name, ts.lastPath, tc.wantPath)
+		path, query := ts.lastRequest()
+		if path != tc.wantPath {
+			t.Fatalf("%s: path=%q want %q", tc.name, path, tc.wantPath)
 		}
 		for k, v := range tc.wantQ {
-			if got := ts.lastQ.Get(k); got != v {
-				t.Fatalf("%s: q[%s]=%q want %q (full: %v)", tc.name, k, got, v, ts.lastQ)
+			if got := query.Get(k); got != v {
+				t.Fatalf("%s: q[%s]=%q want %q (full: %v)", tc.name, k, got, v, query)
 			}
 		}
 	}
@@ -107,7 +109,7 @@ func TestRequiredParamValidation(t *testing.T) {
 	if _, err := c.Futures.GetMACD(ctx, ""); err == nil {
 		t.Fatal("want error for empty coin")
 	}
-	if got := ts.requests; got != 0 {
+	if got := atomic.LoadInt32(&ts.requests); got != 0 {
 		t.Fatalf("validation must fire before HTTP; requests=%d", got)
 	}
 }
@@ -138,9 +140,10 @@ func TestPathParamEscaping(t *testing.T) {
 		_, _ = w.Write([]byte(`{"success":true}`))
 	})
 	c := testClient(t, ts)
-	_, _ = c.OnChain.GetBrowserBlock(context.Background(), "eth", "weird/value")
-	if ts.lastPath != "/api/browser/eth/block/weird%2Fvalue" &&
-		ts.lastPath != "/api/browser/eth/block/weird%252Fvalue" {
-		t.Fatalf("path escaping: %q", ts.lastPath)
+	if _, err := c.OnChain.GetBrowserBlock(context.Background(), "eth", "weird/value"); err != nil {
+		t.Fatal(err)
+	}
+	if path, _ := ts.lastRequest(); path != "/api/browser/eth/block/weird%2Fvalue" {
+		t.Fatalf("path escaping: %q", path)
 	}
 }
