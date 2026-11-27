@@ -49,27 +49,27 @@ func TestFixturesDecode(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.file, func(t *testing.T) {
-			body, err := os.ReadFile(filepath.Join("testdata", tc.file))
-			if err != nil {
-				t.Fatalf("read fixture: %v", err)
-			}
-			if err := json.Unmarshal(body, tc.v); err != nil {
-				t.Fatalf("decode %s: %v", tc.file, err)
-			}
+			readJSONFixture(t, filepath.Join("testdata", tc.file), tc.v)
 		})
+	}
+}
+
+func readJSONFixture(t *testing.T, path string, out any) {
+	t.Helper()
+	body, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	if err := json.Unmarshal(body, out); err != nil {
+		t.Fatalf("decode %s: %v", path, err)
 	}
 }
 
 // TestFixtureSpotChecks verifies a few decoded values from real responses.
 func TestFixtureSpotChecks(t *testing.T) {
 	read := func(name string, v any) {
-		body, err := os.ReadFile(filepath.Join("testdata", name))
-		if err != nil {
-			t.Fatalf("read %s: %v", name, err)
-		}
-		if err := json.Unmarshal(body, v); err != nil {
-			t.Fatalf("decode %s: %v", name, err)
-		}
+		t.Helper()
+		readJSONFixture(t, filepath.Join("testdata", name), v)
 	}
 
 	var heat MarketsCoinHeatmapResponse
