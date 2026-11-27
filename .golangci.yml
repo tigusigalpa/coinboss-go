@@ -1,0 +1,21 @@
+version: "2"
+
+linters:
+  default: standard
+  enable:
+    - govet
+    - staticcheck
+    - errcheck
+    - gofmt
+    - goimports
+    - ineffassign
+    - misspell
+    - unconvert
+    - unused
+
+issues:
+  # The generated service files are mechanical; relax a couple of rules there.
+  exclude-rules:
+    - path: '^(markets|futures|open_interest|funding|long_short|liquidations|liquidation_models|order_book|basis|exchanges|etf|options|cme|hyperliquid|stocks|categories|indices|onchain|aggregates|meta)\.go$'
+      linters:
+        - misspell
